@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -196,26 +196,128 @@ namespace Aperture_Desktop.Forms {
     revoke.Click+=async (sender,args)=>{if(MessageBox.Show("Revoke this recipient's access?","Confirm revocation",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;revoke.Enabled=false;try{await auth.ApiClient.PostAsync("api/content/"+item.Id+"/revoke");form.DialogResult=DialogResult.OK;form.Close();}catch(Exception ex){MessageBox.Show(ex.Message,"Revocation failed");revoke.Enabled=true;}};
     var editTime=Button("Edit time window",195);editTime.Location=new Point(20,155);form.Controls.Add(editTime);
     var editArea=Button("Set allowed area",195);editArea.Location=new Point(230,155);form.Controls.Add(editArea);
-    editTime.Click+=async (sender,args)=>{if(await EditConditions(item,false)){form.DialogResult=DialogResult.OK;form.Close();}};
-    editArea.Click+=async (sender,args)=>{if(await EditConditions(item,true)){form.DialogResult=DialogResult.OK;form.Close();}};
+    editTime.Click+=async (sender,args)=>{if(await EditTimeWindow(item)){form.DialogResult=DialogResult.OK;form.Close();}};
+    editArea.Click+=async (sender,args)=>
+    {
+     editArea.Enabled=false;
+     try
+     {
+      if(await EditAllowedArea(form,item)){form.DialogResult=DialogResult.OK;form.Close();}
+     }
+     finally {if(!editArea.IsDisposed)editArea.Enabled=true;}
+    };
     if(form.ShowDialog(this)==DialogResult.OK)await LoadContent();
    }
   }
-  Task<bool> EditConditions(SharedContent item,bool location) {
-   using(var form=new Form {Text=location?"Allowed viewing area":"Viewing time window",Size=new Size(550,340),StartPosition=FormStartPosition.CenterParent}) {
+  async Task<bool> EditAllowedArea(Form owner, SharedContent item)
+  {
+   var existing = item.Latitude.HasValue && item.Longitude.HasValue
+    ? new PreciseLocationRequest { Latitude = item.Latitude.Value, Longitude = item.Longitude.Value,
+      RadiusMeters = item.RadiusMeters ?? 500 }
+    : null;
+   var area = ChooseAllowedArea(owner, existing);
+   if (area == null) return false;
+   try
+   {
+    await auth.ApiClient.PostAsync<PreciseLocationRequest,object>("api/situational/content/"+item.Id+"/location", area);
+    return true;
+   }
+   catch (Exception ex)
+   {
+    MessageBox.Show(owner, ex.Message, "Could not save allowed area");
+    return false;
+   }
+  }
+
+  PreciseLocationRequest ChooseAllowedArea(IWin32Window owner, PreciseLocationRequest existing)
+  {
+   using (var form = new Form { Text = "Allowed viewing area", ClientSize = new Size(620, 500),
+    MinimumSize = new Size(540, 390), StartPosition = FormStartPosition.CenterParent })
+   {
+    DesktopTheme.Apply(form);
+    var map = new LocationMap(existing?.Latitude, existing?.Longitude)
+    {
+     Location = new Point(20, 50), Size = new Size(580, 285),
+     Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+    };
+    var zoomIn = Button("+", 42, false);
+    var zoomOut = Button("-", 42, false);
+    zoomIn.AccessibleName = "Zoom in";
+    zoomOut.AccessibleName = "Zoom out";
+    zoomIn.Location = new Point(558, 8);
+    zoomOut.Location = new Point(508, 8);
+    zoomIn.Anchor = zoomOut.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+    zoomIn.Click += (s,e) => map.ZoomBy(1);
+    zoomOut.Click += (s,e) => map.ZoomBy(-1);
+
+    var credits = new LinkLabel { Text = "© OpenStreetMap contributors", AutoSize = true,
+     Location = new Point(405, 340), Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+    credits.LinkClicked += (s,e) => System.Diagnostics.Process.Start("https://www.openstreetmap.org/copyright");
+
+    var lat = new NumericUpDown { Location = new Point(20, 393), Width = 150, Minimum = -90,
+     Maximum = 90, DecimalPlaces = 6, Increment = 0.000001m, Value = (decimal)(existing?.Latitude ?? 0),
+     AccessibleName = "Latitude" };
+    var lon = new NumericUpDown { Location = new Point(190, 393), Width = 150, Minimum = -180,
+     Maximum = 180, DecimalPlaces = 6, Increment = 0.000001m, Value = (decimal)(existing?.Longitude ?? 0),
+     AccessibleName = "Longitude" };
+    var radius = new NumericUpDown { Location = new Point(360, 393), Width = 150, Minimum = 1,
+     Maximum = 20000000, Value = (decimal)Math.Max(1, Math.Min(20000000, existing?.RadiusMeters ?? 500)),
+     AccessibleName = "Radius in meters" };
+    var use = Button("Use this area", 145);
+    use.Location = new Point(20, 444);
+    use.Enabled = existing != null;
+    use.Click += (s,e) => form.DialogResult = DialogResult.OK;
+    form.AcceptButton = use;
+
+    var showCoordinates = Button("Show coordinates", 170, false);
+    showCoordinates.Location = new Point(180, 444);
+    showCoordinates.Click += (s,e) =>
+    {
+     map.SetPin((double)lat.Value, (double)lon.Value, true);
+     use.Enabled = true;
+    };
+    bool updatingFromMap = false;
+    EventHandler coordinatesChanged = (s,e) =>
+    {
+     if (updatingFromMap) return;
+     map.SetPin((double)lat.Value, (double)lon.Value, true);
+     use.Enabled = true;
+    };
+    lat.ValueChanged += coordinatesChanged;
+    lon.ValueChanged += coordinatesChanged;
+    map.PinSelected += (latitude, longitude) =>
+    {
+     updatingFromMap = true;
+     lat.Value = Math.Round((decimal)latitude, 6);
+     lon.Value = Math.Round((decimal)longitude, 6);
+     updatingFromMap = false;
+     map.SetPin((double)lat.Value, (double)lon.Value, false);
+     use.Enabled = true;
+    };
+    var fields = new Control[] { FieldLabel("Latitude",20,368), lat,
+     FieldLabel("Longitude",190,368), lon, FieldLabel("Radius (meters)",360,368), radius, use, showCoordinates };
+    foreach (var field in fields) field.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+    form.Controls.AddRange(new Control[] { FieldLabel("Click to drop a pin. Drag to pan.",20,17),
+     map, zoomIn, zoomOut, credits });
+    form.Controls.AddRange(fields);
+    if (form.ShowDialog(owner) != DialogResult.OK) return null;
+    return new PreciseLocationRequest
+    {
+     Latitude = (double)lat.Value, Longitude = (double)lon.Value, RadiusMeters = (double)radius.Value
+    };
+   }
+  }
+
+  Task<bool> EditTimeWindow(SharedContent item) {
+   using(var form=new Form {Text="Viewing time window",Size=new Size(550,340),StartPosition=FormStartPosition.CenterParent}) {
     DesktopTheme.Apply(form);
     var start=new DateTimePicker {Location=new Point(25,60),Width=230,Format=DateTimePickerFormat.Custom,CustomFormat="yyyy-MM-dd HH:mm",ShowCheckBox=true,Checked=item.StartTime.HasValue,Value=item.StartTime.HasValue?item.StartTime.Value.ToLocalTime():DateTime.Now};
     var expiry=new DateTimePicker {Location=new Point(275,60),Width=230,Format=DateTimePickerFormat.Custom,CustomFormat="yyyy-MM-dd HH:mm",ShowCheckBox=true,Checked=item.ExpiresAt.HasValue,Value=item.ExpiresAt.HasValue?item.ExpiresAt.Value.ToLocalTime():DateTime.Now.AddHours(1)};
-    var lat=new NumericUpDown {Location=new Point(25,60),Width=145,Minimum=-90,Maximum=90,DecimalPlaces=6,Value=(decimal)(item.Latitude??0)};
-    var lon=new NumericUpDown {Location=new Point(185,60),Width=145,Minimum=-180,Maximum=180,DecimalPlaces=6,Value=(decimal)(item.Longitude??0)};
-    var radius=new NumericUpDown {Location=new Point(345,60),Width=145,Minimum=1,Maximum=20000000,Value=(decimal)Math.Min(20000000,item.RadiusMeters??500)};
-    if(location)form.Controls.AddRange(new Control[] {lat,lon,radius,new Label {Text="Latitude",Location=new Point(25,35)},new Label {Text="Longitude",Location=new Point(185,35)},new Label {Text="Radius (meters)",Location=new Point(345,35)}});
-    else form.Controls.AddRange(new Control[] {start,expiry,new Label {Text="Start (optional, local time)",Location=new Point(25,35),AutoSize=true},new Label {Text="Expiry (optional, local time)",Location=new Point(275,35),AutoSize=true}});
-    form.Controls.Add(new Label {Text=location?"Replaces the location rule. Recipients must share their device location.":"Changes apply on the next check. Extend expiry within five minutes to restore a suspended viewer.",Location=new Point(25,115),Size=new Size(475,55)});
+    form.Controls.AddRange(new Control[] {start,expiry,FieldLabel("Start (optional, local time)",25,35),FieldLabel("Expiry (optional, local time)",275,35)});
+    form.Controls.Add(new Label {Text="Changes apply on the next check. Extend expiry within five minutes to restore a suspended viewer.",Location=new Point(25,115),Size=new Size(475,55)});
     var save=Button("Save conditions");save.Location=new Point(25,200);form.Controls.Add(save);
     save.Click+=async (sender,args)=>{save.Enabled=false;try {
-     if(location)await auth.ApiClient.PostAsync<PreciseLocationRequest,object>("api/situational/content/"+item.Id+"/location",new PreciseLocationRequest {Latitude=(double)lat.Value,Longitude=(double)lon.Value,RadiusMeters=(double)radius.Value});
-     else await auth.ApiClient.PostAsync<TimeWindowRequest,object>("api/situational/content/"+item.Id+"/time",new TimeWindowRequest {StartTime=start.Checked?(DateTime?)start.Value.ToUniversalTime():null,ExpiresAt=expiry.Checked?(DateTime?)expiry.Value.ToUniversalTime():null});
+     await auth.ApiClient.PostAsync<TimeWindowRequest,object>("api/situational/content/"+item.Id+"/time",new TimeWindowRequest {StartTime=start.Checked?(DateTime?)start.Value.ToUniversalTime():null,ExpiresAt=expiry.Checked?(DateTime?)expiry.Value.ToUniversalTime():null});
      form.DialogResult=DialogResult.OK;form.Close();
     }catch(Exception ex){MessageBox.Show(ex.Message,"Could not save conditions");save.Enabled=true;}};
     return Task.FromResult(form.ShowDialog(this)==DialogResult.OK);
@@ -306,12 +408,21 @@ namespace Aperture_Desktop.Forms {
    var region=new TextBox {Location=new Point(166,233),Width=135};
    var city=new TextBox {Location=new Point(312,233),Width=135};
    var precise=new CheckBox {Text="Require an exact viewing area",Location=new Point(20,275),AutoSize=true};
-   var latitude=new NumericUpDown {Location=new Point(20,323),Width=135,Minimum=-90,Maximum=90,DecimalPlaces=6,Enabled=false};
-   var longitude=new NumericUpDown {Location=new Point(166,323),Width=135,Minimum=-180,Maximum=180,DecimalPlaces=6,Enabled=false};
-   var radius=new NumericUpDown {Location=new Point(312,323),Width=135,Minimum=1,Maximum=20000000,Value=500,Enabled=false};
+   PreciseLocationRequest area = null;
+   var pickArea = Button("Choose on map", 165, false);
+   pickArea.Location = new Point(20, 310);
+   pickArea.Enabled = false;
+   var areaSummary = FieldLabel("Choose a location and radius.", 198, 322);
+   pickArea.Click += (s,e) =>
+   {
+    var selectionArea = ChooseAllowedArea(form, area);
+    if (selectionArea == null) return;
+    area = selectionArea;
+    areaSummary.Text = $"{area.Latitude:F6}, {area.Longitude:F6} · {area.RadiusMeters:N0} m";
+   };
    precise.CheckedChanged+=(s,e)=>
    {
-    latitude.Enabled=longitude.Enabled=radius.Enabled=precise.Checked;
+    pickArea.Enabled=precise.Checked;
     country.Enabled=region.Enabled=city.Enabled=!precise.Checked;
    };
 
@@ -329,8 +440,7 @@ namespace Aperture_Desktop.Forms {
     FieldLabel("Max views (0 = unlimited)",20,121),max,trusted,
     FieldLabel("Allowed location",20,180,true),
     FieldLabel("Country or code",20,210),country,FieldLabel("State or region",166,210),region,FieldLabel("City",312,210),city,
-    precise,FieldLabel("Latitude",20,300),latitude,FieldLabel("Longitude",166,300),longitude,
-    FieldLabel("Radius (meters)",312,300),radius,
+    precise,pickArea,areaSummary,
     FieldLabel("Viewers must allow device location sharing.",20,355),
     FieldLabel("Camera protection",20,378,true),cameraEnabled,blockPhones,blockPeople,requireViewer
    });
@@ -340,7 +450,7 @@ namespace Aperture_Desktop.Forms {
    footer.Controls.Add(submit);
    layout.Controls.Add(footer,0,1);
    layout.SetColumnSpan(footer,2);
-   submit.Click+=async (s,e)=>{submit.Enabled=false;try{if(cameraEnabled.Checked){var capabilities=await auth.ApiClient.GetAsync<ContentCapabilities>("api/content/capabilities");if(capabilities==null||capabilities.CameraPolicyVersion<1)throw new InvalidOperationException("Update the API before sharing camera-restricted content.");}await auth.ApiClient.PostAsync<CreateContentRequest,SharedContent>("api/content",new CreateContentRequest {CameraRestrictions=new CameraRestrictions {Enabled=cameraEnabled.Checked,BlockPhones=cameraEnabled.Checked&&blockPhones.Checked,BlockMultiplePeople=cameraEnabled.Checked&&blockPeople.Checked,RequireViewer=cameraEnabled.Checked&&requireViewer.Checked},Title=title.Text,Recipient=recipient.Text,Body=body.Text,FileDataBase64=imageData,FileType=imageType,ExpiresAt=expiry.Checked?(DateTime?)expiry.Value.ToUniversalTime():null,StartTime=start.Checked?(DateTime?)start.Value.ToUniversalTime():null,MaxViews=max.Value==0?(int?)null:(int)max.Value,RequireTrustedDevice=trusted.Checked,AllowedCountry=precise.Checked?null:country.Text,AllowedRegion=precise.Checked?null:region.Text,AllowedCity=precise.Checked?null:city.Text,Latitude=precise.Checked?(double?)latitude.Value:null,Longitude=precise.Checked?(double?)longitude.Value:null,RadiusMeters=precise.Checked?(double?)radius.Value:null});form.DialogResult=DialogResult.OK;form.Close();}catch(Exception ex){MessageBox.Show(ex.Message,"Share failed");}finally{if(!submit.IsDisposed)submit.Enabled=true;}};
+   submit.Click+=async (s,e)=>{if(precise.Checked && area == null){MessageBox.Show(form,"Choose the allowed area on the map before sharing.","Allowed viewing area");return;}submit.Enabled=false;try{if(cameraEnabled.Checked){var capabilities=await auth.ApiClient.GetAsync<ContentCapabilities>("api/content/capabilities");if(capabilities==null||capabilities.CameraPolicyVersion<1)throw new InvalidOperationException("Update the API before sharing camera-restricted content.");}await auth.ApiClient.PostAsync<CreateContentRequest,SharedContent>("api/content",new CreateContentRequest {CameraRestrictions=new CameraRestrictions {Enabled=cameraEnabled.Checked,BlockPhones=cameraEnabled.Checked&&blockPhones.Checked,BlockMultiplePeople=cameraEnabled.Checked&&blockPeople.Checked,RequireViewer=cameraEnabled.Checked&&requireViewer.Checked},Title=title.Text,Recipient=recipient.Text,Body=body.Text,FileDataBase64=imageData,FileType=imageType,ExpiresAt=expiry.Checked?(DateTime?)expiry.Value.ToUniversalTime():null,StartTime=start.Checked?(DateTime?)start.Value.ToUniversalTime():null,MaxViews=max.Value==0?(int?)null:(int)max.Value,RequireTrustedDevice=trusted.Checked,AllowedCountry=precise.Checked?null:country.Text,AllowedRegion=precise.Checked?null:region.Text,AllowedCity=precise.Checked?null:city.Text,Latitude=precise.Checked?area?.Latitude:null,Longitude=precise.Checked?area?.Longitude:null,RadiusMeters=precise.Checked?area?.RadiusMeters:null});form.DialogResult=DialogResult.OK;form.Close();}catch(Exception ex){MessageBox.Show(ex.Message,"Share failed");}finally{if(!submit.IsDisposed)submit.Enabled=true;}};
    if(form.ShowDialog(this)==DialogResult.OK)await LoadContent();
   }}
   async Task Open(SharedContent item) {
